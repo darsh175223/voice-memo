@@ -1,0 +1,47 @@
+{
+  "name": "voice-memo",
+  "version": "1.0.0",
+  "description": "iPhone-style voice memo app built with Electron",
+  "main": "src/main/main.js",
+  "author": "Voice Memo",
+  "scripts": {
+    "start": "electron .",
+    "setup-ffmpeg": "node scripts/download-ffmpeg.js",
+    "build": "electron-builder",
+    "build:win": "electron-builder --win"
+  },
+  "build": {
+    "appId": "com.voicememo.app",
+    "productName": "Voice Memo",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "node_modules/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "bin/ffmpeg.exe",
+        "to": "ffmpeg/ffmpeg.exe"
+      }
+    ],
+    "win": {
+      "target": "portable",
+      "artifactName": "VoiceMemo-${version}.${ext}",
+      "signAndEditExecutable": false
+    },
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/onnxruntime-node/**"
+    ]
+  },
+  "devDependencies": {
+    "electron": "^28.0.0",
+    "electron-builder": "^26.8.1"
+  },
+  "dependencies": {
+    "@xenova/transformers": "^2.17.2",
+    "fluent-ffmpeg": "^2.1.2"
+  }
+}

@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; media-src 'self' data: blob: memo:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline';" />
+  <title>Voice Memo</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app">
+    <header id="main-header">
+      <h1>Voice Memos</h1>
+    </header>
+
+    <div id="record-section">
+      <input
+        type="text"
+        id="memo-name"
+        placeholder="Recording name (optional)"
+        spellcheck="false"
+      />
+      <button id="record-btn">
+        <span class="record-icon"></span>
+      </button>
+      <div id="timer">00:00</div>
+      <div id="capture-status" role="status" aria-live="polite"></div>
+    </div>
+
+    <div id="recordings-list"></div>
+  </div>
+
+  <audio id="audio-player" style="display:none"></audio>
+  <section id="transcript-page" class="transcript-page" aria-hidden="true" style="display:none">
+    <div class="transcript-topbar">
+      <button id="transcript-close" class="icon-btn" aria-label="Close transcription">X</button>
+      <div class="transcript-heading">
+        <h2 id="transcript-title">Transcription</h2>
+        <p id="transcript-model">No transcription yet</p>
+      </div>
+      <button id="transcript-copy" class="transcript-copy-btn">Copy</button>
+    </div>
+    <main class="transcript-content">
+      <pre id="transcript-text">No transcription yet.</pre>
+    </main>
+  </section>
+  <div id="delete-dialog" class="dialog-overlay" style="display:none">
+    <div class="dialog-box">
+      <p class="dialog-title">Delete Recording?</p>
+      <p class="dialog-message">Are you sure you want to delete this recording? This cannot be undone.</p>
+      <div class="dialog-actions">
+        <button id="dialog-cancel" class="dialog-btn cancel-btn">Cancel</button>
+        <button id="dialog-confirm" class="dialog-btn delete-confirm-btn">Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="renderer.js"></script>
+</body>
+</html>
