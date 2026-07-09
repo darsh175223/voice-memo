@@ -3,3 +3,7 @@ dist/
 bin/
 .antigravitycli/
 *.log
+python-clients/
+.env
+.env.*
+!.env.example

@@ -11,6 +11,12 @@ contextBridge.exposeInMainWorld("voiceMemo", {
   getTranscriptionStatuses: () => ipcRenderer.invoke("get-transcription-statuses"),
   getTranscription: (filename) =>
     ipcRenderer.invoke("get-transcription", { filename }),
+  retryTranscription: (filename) =>
+    ipcRenderer.invoke("retry-transcription", { filename }),
+  skipTranscription: (filename) =>
+    ipcRenderer.invoke("skip-transcription", { filename }),
+  transcribeAll: () =>
+    ipcRenderer.invoke("transcribe-all"),
   onTranscriptionsUpdated: (callback) => {
     const listener = () => callback();
     ipcRenderer.on("transcriptions-updated", listener);
@@ -20,6 +26,8 @@ contextBridge.exposeInMainWorld("voiceMemo", {
     ipcRenderer.invoke("start-recording-session", { sessionId, customName }),
   addRecordingChunk: (sessionId, chunkData, chunkIndex) =>
     ipcRenderer.invoke("add-recording-chunk", { sessionId, chunkData, chunkIndex }),
+  addTranscriptionChunk: (sessionId, chunkData, chunkIndex) =>
+    ipcRenderer.invoke("add-transcription-chunk", { sessionId, chunkData, chunkIndex }),
   finishRecordingSession: (sessionId) =>
     ipcRenderer.invoke("finish-recording-session", { sessionId }),
 });

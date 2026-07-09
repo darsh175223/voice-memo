@@ -21,11 +21,7 @@ let transcriptionState = {};
 let transcriptionWorkerRunning = false;
 let transcriptionWorkerScheduled = false;
 let recordingActive = false;
-const TRANSCRIPTION_MODELS = {
-  small: "Xenova/whisper-small",
-  medium: "Xenova/whisper-medium",
-};
-const MODEL_ORDER = ["small", "medium"];
+const sessionTranscriptionQueues = new Map();
 
 function getRecordingsDir() {
   return path.join(app.getPath("userData"), "VoiceMemos");
@@ -90,6 +86,20 @@ function getManifestPath(sessionDir) {
   return path.join(sessionDir, "manifest.json");
 }
 
+function getChunkPath(sessionDir, prefix, chunkIndex) {
+  const index = Number(chunkIndex);
+  if (!Number.isInteger(index) || index < 0) {
+    throw new Error("Recording chunk index is invalid.");
+  }
+  const filename = `${prefix}-${index}.webm`;
+  const targetPath = path.resolve(sessionDir, filename);
+  const rootPath = path.resolve(sessionDir);
+  if (targetPath !== rootPath && targetPath.startsWith(rootPath + path.sep)) {
+    return { index, filename, targetPath };
+  }
+  throw new Error("Recording chunk path is invalid.");
+}
+
 function readSessionManifest(sessionDir) {
   return JSON.parse(fs.readFileSync(getManifestPath(sessionDir), "utf8"));
 }
@@ -123,8 +133,9 @@ function saveTranscriptionState() {
 function getDefaultTranscriptionEntry(filename) {
   return {
     filename,
-    small: { status: "none", text: "", error: "" },
-    medium: { status: "none", text: "", error: "" },
+    status: "none",
+    text: "",
+    error: "",
     updatedAt: null,
   };
 }
@@ -136,9 +147,9 @@ function getTranscriptionEntry(filename) {
   return transcriptionState[filename];
 }
 
-function updateTranscriptionStatus(filename, model, patch) {
+function updateTranscriptionStatus(filename, patch) {
   const entry = getTranscriptionEntry(filename);
-  entry[model] = { ...entry[model], ...patch };
+  Object.assign(entry, patch);
   entry.updatedAt = new Date().toISOString();
   saveTranscriptionState();
 }
@@ -149,13 +160,91 @@ function notifyTranscriptionUpdated() {
   }
 }
 
+function getSessionTranscriptionText(manifest) {
+  return [...(manifest.transcriptionChunks || [])]
+    .sort((a, b) => a.index - b.index)
+    .map((chunk) => (chunk.text || "").trim())
+    .filter(Boolean)
+    .join(" ")
+    .trim();
+}
+
+async function transcribeSessionChunk(sessionId, chunkPath, chunkIndex) {
+  const sessionDir = getSessionDir(sessionId);
+  const text = await runTranscriptionChild({
+    filePath: chunkPath,
+    filename: path.basename(chunkPath),
+    languageCode: "en",
+  });
+
+  const manifest = readSessionManifest(sessionDir);
+  manifest.transcriptionChunks = manifest.transcriptionChunks || [];
+  const existingIdx = manifest.transcriptionChunks.findIndex((chunk) => chunk.index === chunkIndex);
+  const chunkEntry = { index: chunkIndex, text, error: "" };
+  if (existingIdx > -1) {
+    manifest.transcriptionChunks[existingIdx] = chunkEntry;
+  } else {
+    manifest.transcriptionChunks.push(chunkEntry);
+  }
+  manifest.transcriptionText = getSessionTranscriptionText(manifest);
+  writeSessionManifest(sessionDir, manifest);
+}
+
+function enqueueSessionTranscription(sessionId, chunkPath, chunkIndex) {
+  const previous = sessionTranscriptionQueues.get(sessionId) || Promise.resolve();
+  const next = previous
+    .catch(() => {})
+    .then(() => transcribeSessionChunk(sessionId, chunkPath, chunkIndex))
+    .catch((err) => {
+      console.error(`Session transcription chunk ${chunkIndex} failed:`, err);
+      try {
+        const sessionDir = getSessionDir(sessionId);
+        const manifest = readSessionManifest(sessionDir);
+        manifest.transcriptionChunks = manifest.transcriptionChunks || [];
+        const existingIdx = manifest.transcriptionChunks.findIndex((chunk) => chunk.index === chunkIndex);
+        const chunkEntry = {
+          index: chunkIndex,
+          text: "",
+          error: normalizeErrorMessage(err),
+        };
+        if (existingIdx > -1) {
+          manifest.transcriptionChunks[existingIdx] = chunkEntry;
+        } else {
+          manifest.transcriptionChunks.push(chunkEntry);
+        }
+        manifest.transcriptionError = normalizeErrorMessage(err);
+        writeSessionManifest(sessionDir, manifest);
+      } catch (manifestErr) {
+        console.error("Failed to save session transcription error:", manifestErr);
+      }
+    })
+    .finally(() => {
+      if (sessionTranscriptionQueues.get(sessionId) === next) {
+        sessionTranscriptionQueues.delete(sessionId);
+      }
+    });
+
+  sessionTranscriptionQueues.set(sessionId, next);
+  return next;
+}
+
+function waitForSessionTranscriptions(sessionId) {
+  return sessionTranscriptionQueues.get(sessionId) || Promise.resolve();
+}
+
 function normalizeErrorMessage(err) {
   const message = err && err.message ? err.message : String(err);
   if (/ffmpeg|Invalid data|could not find codec|moov atom|format/i.test(message)) {
     return "File format is not supported or the audio file is damaged.";
   }
-  if (/fetch|network|ENOTFOUND|ECONN|HTTP|download/i.test(message)) {
-    return "Could not download the Whisper model. Check your connection and try again.";
+  if (/RIVA_API_KEY/i.test(message)) {
+    return "RIVA_API_KEY is missing. Add it to a local .env file in the project root.";
+  }
+  if (/riva|grpc|python|not found|setup-riva/i.test(message)) {
+    return "Riva transcription service error. Ensure npm run setup-riva has been run and Python is available.";
+  }
+  if (/network|ENOTFOUND|ECONN|HTTP|download|timeout/i.test(message)) {
+    return "Could not reach the Riva transcription service. Check your connection.";
   }
   if (/recordings folder|outside/i.test(message)) {
     return "Recording path is invalid.";
@@ -163,7 +252,7 @@ function normalizeErrorMessage(err) {
   return message || "Transcription failed.";
 }
 
-function runTranscriptionChild({ filePath, filename, model }) {
+function runTranscriptionChild({ filePath, filename, languageCode }) {
   return new Promise((resolve, reject) => {
     const child = fork(path.join(__dirname, "transcription-worker.js"), [], {
       env: {
@@ -205,49 +294,9 @@ function runTranscriptionChild({ filePath, filename, model }) {
       type: "transcribe",
       filePath,
       filename,
-      modelName: TRANSCRIPTION_MODELS[model],
-      cacheDir: path.join(app.getPath("userData"), "whisper-models"),
+      languageCode: languageCode || "en",
       ffmpegPath: getFfmpegPath(),
     });
-  });
-}
-
-function decodeAudioForWhisper(filePath, filename) {
-  return new Promise((resolve, reject) => {
-    if (path.extname(filename).toLowerCase() !== ".mp3") {
-      reject(new Error("File format is not matching. Only MP3 recordings are supported."));
-      return;
-    }
-
-    const tempPcmPath = path.join(os.tmpdir(), `voice-memo-transcribe-${Date.now()}-${Math.random().toString(16).slice(2)}.pcm`);
-    const ffmpegPath = getFfmpegPath();
-    const command = ffmpeg(filePath);
-    if (fs.existsSync(ffmpegPath)) {
-      command.setFfmpegPath(ffmpegPath);
-    }
-    command
-      .audioChannels(1)
-      .audioFrequency(16000)
-      .format("s16le")
-      .save(tempPcmPath)
-      .on("end", () => {
-        try {
-          const buffer = fs.readFileSync(tempPcmPath);
-          const audio = new Float32Array(buffer.length / 2);
-          for (let i = 0; i < audio.length; i++) {
-            audio[i] = buffer.readInt16LE(i * 2) / 32768;
-          }
-          fs.unlinkSync(tempPcmPath);
-          resolve(audio);
-        } catch (err) {
-          if (fs.existsSync(tempPcmPath)) fs.unlinkSync(tempPcmPath);
-          reject(err);
-        }
-      })
-      .on("error", (err) => {
-        if (fs.existsSync(tempPcmPath)) fs.unlinkSync(tempPcmPath);
-        reject(err);
-      });
   });
 }
 
@@ -300,8 +349,27 @@ async function finalizeSession(sessionId, { recovered = false } = {}) {
   const filePath = getSafeRecordingPath(filename);
 
   await convertWebmToMp3(combinedPath, filePath);
+
+  const transcriptionText = getSessionTranscriptionText(manifest);
+  if (transcriptionText) {
+    updateTranscriptionStatus(filename, {
+      status: "done",
+      text: transcriptionText,
+      error: "",
+    });
+    notifyTranscriptionUpdated();
+  } else if (manifest.transcriptionError) {
+    updateTranscriptionStatus(filename, {
+      status: "failed",
+      text: "",
+      error: manifest.transcriptionError,
+    });
+    notifyTranscriptionUpdated();
+  } else {
+    scheduleTranscriptionWorker();
+  }
+
   removeDirSafe(sessionDir);
-  scheduleTranscriptionWorker();
   return parseFilename(filename);
 }
 
@@ -352,22 +420,9 @@ async function recoverRecordingSessions() {
   }
 }
 
-function getBestTranscript(entry) {
-  if (entry.medium.status === "done" && entry.medium.text) {
-    return { model: "medium", text: entry.medium.text };
-  }
-  if (entry.small.status === "done" && entry.small.text) {
-    return { model: "small", text: entry.small.text };
-  }
-  return { model: null, text: "" };
-}
-
 function getTranscriptionSnapshot(filename) {
   const entry = getTranscriptionEntry(filename);
-  return {
-    ...entry,
-    best: getBestTranscript(entry),
-  };
+  return { ...entry };
 }
 
 function getSortedRecordingEntries() {
@@ -391,26 +446,26 @@ function getSortedRecordingEntries() {
   return parsed.sort((a, b) => b.datetime.localeCompare(a.datetime));
 }
 
-async function transcribeRecordingModel(recording, model) {
+async function transcribeRecording(recording, languageCode) {
   const filename = recording.filename;
   const entry = getTranscriptionEntry(filename);
-  if (entry[model].status === "done" || entry[model].status === "in-progress" || entry[model].status === "failed") {
+  if (entry.status === "done" || entry.status === "in-progress" || entry.status === "skipped") {
     return;
   }
 
-  updateTranscriptionStatus(filename, model, { status: "in-progress", error: "" });
+  updateTranscriptionStatus(filename, { status: "in-progress", error: "" });
   notifyTranscriptionUpdated();
 
   try {
     const filePath = getSafeRecordingPath(filename);
-    const text = await runTranscriptionChild({ filePath, filename, model });
-    updateTranscriptionStatus(filename, model, {
+    const text = await runTranscriptionChild({ filePath, filename, languageCode });
+    updateTranscriptionStatus(filename, {
       status: "done",
       text,
       error: "",
     });
   } catch (err) {
-    updateTranscriptionStatus(filename, model, {
+    updateTranscriptionStatus(filename, {
       status: "failed",
       error: normalizeErrorMessage(err),
     });
@@ -439,11 +494,9 @@ async function runTranscriptionWorker() {
     }
 
     for (const recording of recordings) {
-      for (const model of MODEL_ORDER) {
-        const entry = getTranscriptionEntry(recording.filename);
-        if (entry[model].status === "none") {
-          await transcribeRecordingModel(recording, model);
-        }
+      const entry = getTranscriptionEntry(recording.filename);
+      if (entry.status === "none" || entry.status === "failed") {
+        await transcribeRecording(recording, "en");
       }
     }
   } catch (err) {
@@ -633,6 +686,9 @@ ipcMain.handle("start-recording-session", async (event, { sessionId, customName 
     dt: generateDatetime(),
     status: "recording",
     chunks: [],
+    transcriptionChunks: [],
+    transcriptionText: "",
+    transcriptionError: "",
   };
 
   writeSessionManifest(sessionDir, manifest);
@@ -641,15 +697,14 @@ ipcMain.handle("start-recording-session", async (event, { sessionId, customName 
 
 ipcMain.handle("add-recording-chunk", async (event, { sessionId, chunkData, chunkIndex }) => {
   const sessionDir = getSessionDir(sessionId);
-  const chunkFilename = `chunk-${chunkIndex}.webm`;
-  const chunkPath = path.join(sessionDir, chunkFilename);
+  const { index, filename: chunkFilename, targetPath: chunkPath } = getChunkPath(sessionDir, "chunk", chunkIndex);
 
   const buffer = Buffer.from(chunkData);
   fs.writeFileSync(chunkPath, buffer);
 
   const manifest = readSessionManifest(sessionDir);
-  const existingIdx = manifest.chunks.findIndex((c) => c.index === chunkIndex);
-  const newChunk = { index: chunkIndex, file: chunkFilename };
+  const existingIdx = manifest.chunks.findIndex((c) => c.index === index);
+  const newChunk = { index, file: chunkFilename };
   if (existingIdx > -1) {
     manifest.chunks[existingIdx] = newChunk;
   } else {
@@ -660,12 +715,23 @@ ipcMain.handle("add-recording-chunk", async (event, { sessionId, chunkData, chun
   return { success: true };
 });
 
+ipcMain.handle("add-transcription-chunk", async (event, { sessionId, chunkData, chunkIndex }) => {
+  const sessionDir = getSessionDir(sessionId);
+  const { index, targetPath: chunkPath } = getChunkPath(sessionDir, "transcription-chunk", chunkIndex);
+
+  const buffer = Buffer.from(chunkData);
+  fs.writeFileSync(chunkPath, buffer);
+  enqueueSessionTranscription(sessionId, chunkPath, index);
+  return { success: true };
+});
+
 ipcMain.handle("finish-recording-session", async (event, { sessionId }) => {
   const sessionDir = getSessionDir(sessionId);
   const manifest = readSessionManifest(sessionDir);
   manifest.status = "complete";
   writeSessionManifest(sessionDir, manifest);
 
+  await waitForSessionTranscriptions(sessionId);
   const recording = await finalizeSession(sessionId);
   return recording;
 });
@@ -735,5 +801,35 @@ ipcMain.handle("get-transcription", async (event, { filename }) => {
 });
 
 ipcMain.handle("copy-transcription", async (event, { filename }) => {
-  return getBestTranscript(getTranscriptionEntry(filename)).text;
+  const entry = getTranscriptionEntry(filename);
+  return entry.text || "";
+});
+
+ipcMain.handle("retry-transcription", async (event, { filename }) => {
+  const entry = getTranscriptionEntry(filename);
+  if (entry.status === "failed" || entry.status === "skipped") {
+    updateTranscriptionStatus(filename, { status: "none", error: "" });
+    scheduleTranscriptionWorker();
+  }
+  return getTranscriptionSnapshot(filename);
+});
+
+ipcMain.handle("skip-transcription", async (event, { filename }) => {
+  const entry = getTranscriptionEntry(filename);
+  if (entry.status !== "done") {
+    updateTranscriptionStatus(filename, { status: "skipped", error: "", text: "" });
+  }
+  return getTranscriptionSnapshot(filename);
+});
+
+ipcMain.handle("transcribe-all", async () => {
+  const recordings = getSortedRecordingEntries();
+  for (const recording of recordings) {
+    const entry = getTranscriptionEntry(recording.filename);
+    if (entry.status !== "done" && entry.status !== "in-progress") {
+      updateTranscriptionStatus(recording.filename, { status: "none", error: "" });
+    }
+  }
+  scheduleTranscriptionWorker();
+  return true;
 });
