@@ -10,6 +10,7 @@ const dialogConfirm = document.getElementById("dialog-confirm");
 const transcriptPage = document.getElementById("transcript-page");
 const transcriptClose = document.getElementById("transcript-close");
 const transcriptCopy = document.getElementById("transcript-copy");
+const transcribeAllBtn = document.getElementById("transcribe-all-btn");
 const transcriptTitle = document.getElementById("transcript-title");
 const transcriptModel = document.getElementById("transcript-model");
 const transcriptText = document.getElementById("transcript-text");
@@ -29,7 +30,17 @@ const metadataAudio = new Audio();
 
 let currentSessionId = null;
 let chunkIndex = 0;
+let transcriptionChunkIndex = 0;
 let pendingChunkPromises = [];
+let pendingTranscriptionChunkPromises = [];
+let transcriptionRecorders = [];
+let transcriptionStopPromise = null;
+let transcriptionChunkTimer = null;
+
+const RECORDING_CHUNK_MS = 60000;
+const TRANSCRIPTION_CHUNK_MS = 60000;
+const TRANSCRIPTION_OVERLAP_MS = 3000;
+const TRANSCRIPTION_START_INTERVAL_MS = TRANSCRIPTION_CHUNK_MS - TRANSCRIPTION_OVERLAP_MS;
 
 const PLAY_SVG = `<svg viewBox="0 0 24 24"><polygon points="8,4 20,12 8,20" /></svg>`;
 const PAUSE_SVG = `<svg viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>`;
@@ -94,6 +105,82 @@ function createMixedRecordingStream(micStream, speakerStream) {
       await audioContext.close();
     },
   };
+}
+function saveBlobChunk(blob, index, saveFn, logPrefix) {
+  const sessionId = currentSessionId;
+  if (!sessionId || !blob || blob.size === 0) return Promise.resolve();
+
+  return (async () => {
+    const arrayBuffer = await blob.arrayBuffer();
+    const chunkData = Array.from(new Uint8Array(arrayBuffer));
+    await saveFn(sessionId, chunkData, index);
+    console.log(`${logPrefix} ${index} for session ${sessionId}`);
+  })();
+}
+
+function startTranscriptionChunkRecorder(stream) {
+  if (!currentSessionId) return;
+
+  const recorder = new MediaRecorder(stream, { mimeType: "audio/webm" });
+  const index = transcriptionChunkIndex++;
+  let stopTimer = null;
+  let resolveStopped;
+  const stoppedPromise = new Promise((resolve) => {
+    resolveStopped = resolve;
+  });
+
+  recorder.ondataavailable = (e) => {
+    if (!e.data || e.data.size === 0) return;
+    const promise = saveBlobChunk(
+      e.data,
+      index,
+      window.voiceMemo.addTranscriptionChunk,
+      "Saved transcription chunk"
+    );
+    pendingTranscriptionChunkPromises.push(promise);
+  };
+
+  recorder.onerror = (e) => {
+    console.error("Transcription MediaRecorder error:", e.error);
+  };
+
+  recorder.onstop = () => {
+    if (stopTimer) clearTimeout(stopTimer);
+    transcriptionRecorders = transcriptionRecorders.filter((item) => item.recorder !== recorder);
+    resolveStopped();
+  };
+
+  recorder.start();
+  stopTimer = setTimeout(() => {
+    if (recorder.state !== "inactive") {
+      recorder.stop();
+    }
+  }, TRANSCRIPTION_CHUNK_MS);
+
+  transcriptionRecorders.push({ recorder, stopTimer, stoppedPromise });
+}
+
+function startRollingTranscriptionChunks(stream) {
+  startTranscriptionChunkRecorder(stream);
+  transcriptionChunkTimer = setInterval(() => {
+    startTranscriptionChunkRecorder(stream);
+  }, TRANSCRIPTION_START_INTERVAL_MS);
+}
+
+function stopRollingTranscriptionChunks() {
+  if (transcriptionChunkTimer) {
+    clearInterval(transcriptionChunkTimer);
+    transcriptionChunkTimer = null;
+  }
+
+  const stopPromises = transcriptionRecorders.map((item) => item.stoppedPromise);
+  transcriptionRecorders.forEach(({ recorder, stopTimer }) => {
+    if (stopTimer) clearTimeout(stopTimer);
+    if (recorder.state !== "inactive") {
+      recorder.stop();
+    }
+  });
+  return Promise.all(stopPromises);
 }
 
 async function startRecording() {
@@ -121,7 +208,10 @@ async function startRecording() {
 
     currentSessionId = "session_" + Date.now();
     chunkIndex = 0;
+    transcriptionChunkIndex = 0;
     pendingChunkPromises = [];
+    pendingTranscriptionChunkPromises = [];
+    transcriptionRecorders = [];
 
     const customName = memoNameInput.value.trim();
     await window.voiceMemo.startRecordingSession(currentSessionId, customName);
@@ -130,16 +220,13 @@ async function startRecording() {
 
     mediaRecorder.ondataavailable = (e) => {
       if (e.data && e.data.size > 0) {
-        const chunkBlob = e.data;
         const currentChunkIndex = chunkIndex++;
-        
-        const promise = (async () => {
-          const arrayBuffer = await chunkBlob.arrayBuffer();
-          const chunkData = Array.from(new Uint8Array(arrayBuffer));
-          await window.voiceMemo.addRecordingChunk(currentSessionId, chunkData, currentChunkIndex);
-          console.log(`Saved chunk ${currentChunkIndex} for session ${currentSessionId}`);
-        })();
-        
+        const promise = saveBlobChunk(
+          e.data,
+          currentChunkIndex,
+          window.voiceMemo.addRecordingChunk,
+          "Saved recording chunk"
+        );
         pendingChunkPromises.push(promise);
       }
     };
@@ -155,8 +242,11 @@ async function startRecording() {
         setCaptureStatus("Saving recording...", "info");
         recordBtn.disabled = true;
 
-        // Wait for all chunks to finish writing
-        await Promise.all(pendingChunkPromises);
+        // Wait for all recorders to emit final blobs, then wait for IPC writes.
+        if (transcriptionStopPromise) {
+          await transcriptionStopPromise;
+        }
+        await Promise.all([...pendingChunkPromises, ...pendingTranscriptionChunkPromises]);
 
         // Finalize session on main process
         const result = await window.voiceMemo.finishRecordingSession(currentSessionId);
@@ -171,12 +261,15 @@ async function startRecording() {
         recordBtn.disabled = false;
         await cleanup();
         pendingChunkPromises = [];
+        pendingTranscriptionChunkPromises = [];
+        transcriptionRecorders = [];
+        transcriptionStopPromise = null;
         currentSessionId = null;
       }
     };
 
-    // Trigger ondataavailable every 60 seconds (1 minute)
-    mediaRecorder.start(60000);
+    mediaRecorder.start(RECORDING_CHUNK_MS);
+    startRollingTranscriptionChunks(stream);
     recordBtn.disabled = false;
     recordBtn.classList.add("recording");
     setCaptureStatus("Recording mic + system audio.", "success");
@@ -198,6 +291,7 @@ async function startRecording() {
 
 function stopRecording() {
   if (mediaRecorder && mediaRecorder.state !== "inactive") {
+    transcriptionStopPromise = stopRollingTranscriptionChunks();
     mediaRecorder.stop();
     recordBtn.classList.remove("recording");
     clearInterval(timerInterval);
@@ -242,6 +336,9 @@ function renderRecordings(recordings) {
         const statusText = getTranscriptionStatusText(status);
         const statusClass = getTranscriptionStatusClass(status);
         const hasTranscript = Boolean(getTranscriptText(status));
+        const isDone = status?.status === "done";
+        const isFailed = status?.status === "failed";
+        const isSkipped = status?.status === "skipped";
         const filenameAttr = escapeAttr(r.filename);
         return `
     <div class="recording-item" data-filename="${filenameAttr}">
@@ -266,8 +363,10 @@ function renderRecordings(recordings) {
           <div class="progress-bar-tooltip">0:00</div>
         </div>
         <div class="transcription-actions">
-          <button class="view-transcription-btn" data-filename="${filenameAttr}">View transcription</button>
+          <button class="view-transcription-btn" data-filename="${filenameAttr}">View</button>
           <button class="copy-transcription-btn" data-filename="${filenameAttr}" ${hasTranscript ? "" : "disabled"}>Copy</button>
+          ${!isDone ? `<button class="retry-transcription-btn" data-filename="${filenameAttr}">Transcribe</button>` : ""}
+          ${!isDone ? `<button class="skip-transcription-btn" data-filename="${filenameAttr}">Skip</button>` : ""}
         </div>
       </div>
     </div>
@@ -289,26 +388,24 @@ function escapeAttr(text) {
 
 function getTranscriptionStatusText(status) {
   if (!status) return "No transcription yet";
-  if (status.medium?.status === "done") return "Medium ready";
-  if (status.medium?.status === "in-progress") return "Medium in progress";
-  if (status.small?.status === "done") return "Small ready";
-  if (status.small?.status === "in-progress") return "Small in progress";
-  if (status.medium?.status === "failed") return status.medium.error || "Medium failed";
-  if (status.small?.status === "failed") return status.small.error || "Small failed";
+  if (status.status === "done") return "Ready";
+  if (status.status === "in-progress") return "Transcribing...";
+  if (status.status === "skipped") return "Skipped";
+  if (status.status === "failed") return status.error || "Transcription failed";
   return "No transcription yet";
 }
 
 function getTranscriptionStatusClass(status) {
   if (!status) return "none";
-  if (status.medium?.status === "done") return "medium";
-  if (status.small?.status === "done") return "small";
-  if (status.medium?.status === "in-progress" || status.small?.status === "in-progress") return "working";
-  if (status.medium?.status === "failed" || status.small?.status === "failed") return "failed";
+  if (status.status === "done") return "done";
+  if (status.status === "in-progress") return "working";
+  if (status.status === "skipped") return "skipped";
+  if (status.status === "failed") return "failed";
   return "none";
 }
 
 function getTranscriptText(status) {
-  return status?.best?.text || "";
+  return status?.text || "";
 }
 
 async function copyText(text, button) {
@@ -344,6 +441,8 @@ recordingsList.addEventListener("click", async (e) => {
   const deleteBtn = e.target.closest(".player-delete-btn");
   const viewTranscriptBtn = e.target.closest(".view-transcription-btn");
   const copyTranscriptBtn = e.target.closest(".copy-transcription-btn");
+  const retryTranscriptBtn = e.target.closest(".retry-transcription-btn");
+  const skipTranscriptBtn = e.target.closest(".skip-transcription-btn");
   const progressBar = e.target.closest(".progress-bar-container");
 
   if (chevronBtn || header) {
@@ -362,6 +461,18 @@ recordingsList.addEventListener("click", async (e) => {
     const filename = copyTranscriptBtn.dataset.filename;
     const text = getTranscriptText(transcriptionStatuses[filename]);
     copyText(text, copyTranscriptBtn);
+  } else if (retryTranscriptBtn) {
+    const filename = retryTranscriptBtn.dataset.filename;
+    retryTranscriptBtn.disabled = true;
+    retryTranscriptBtn.textContent = "Retrying...";
+    await window.voiceMemo.retryTranscription(filename);
+    loadTranscriptionStatuses();
+  } else if (skipTranscriptBtn) {
+    const filename = skipTranscriptBtn.dataset.filename;
+    skipTranscriptBtn.disabled = true;
+    skipTranscriptBtn.textContent = "Skipping...";
+    await window.voiceMemo.skipTranscription(filename);
+    loadTranscriptionStatuses();
   } else if (progressBar) {
     const filename = progressBar.dataset.filename;
     seekAudio(progressBar, e);
@@ -649,7 +760,7 @@ async function refreshTranscriptPage(filename) {
     transcriptTitle.textContent = titleItem ? titleItem.textContent : "Transcription";
     transcriptModel.textContent = getTranscriptionStatusText(status);
     const text = getTranscriptText(status);
-    transcriptText.textContent = text || status.small?.error || status.medium?.error || "No transcription yet.";
+    transcriptText.textContent = text || status.error || "No transcription yet.";
     transcriptCopy.disabled = !text;
   } catch (err) {
     transcriptModel.textContent = "Transcription unavailable";
@@ -674,6 +785,20 @@ transcriptCopy.addEventListener("click", () => {
 
 window.voiceMemo.onTranscriptionsUpdated(() => {
   loadTranscriptionStatuses();
+});
+
+transcribeAllBtn.addEventListener("click", async () => {
+  transcribeAllBtn.disabled = true;
+  transcribeAllBtn.textContent = "Transcribing all...";
+  try {
+    await window.voiceMemo.transcribeAll();
+  } finally {
+    loadTranscriptionStatuses();
+    setTimeout(() => {
+      transcribeAllBtn.disabled = false;
+      transcribeAllBtn.textContent = "Transcribe All";
+    }, 2000);
+  }
 });
 
 deleteDialog.addEventListener("click", (e) => {
