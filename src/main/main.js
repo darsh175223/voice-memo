@@ -22,6 +22,7 @@ let transcriptionWorkerRunning = false;
 let transcriptionWorkerScheduled = false;
 let recordingActive = false;
 const sessionTranscriptionQueues = new Map();
+const TRANSCRIPTION_TIMEOUT_MS = 5 * 60 * 1000;
 
 function getRecordingsDir() {
   return path.join(app.getPath("userData"), "VoiceMemos");
@@ -105,7 +106,12 @@ function readSessionManifest(sessionDir) {
 }
 
 function writeSessionManifest(sessionDir, manifest) {
-  fs.writeFileSync(getManifestPath(sessionDir), JSON.stringify(manifest, null, 2));
+  // Atomic write: crash mid-write must not corrupt the manifest, or recovery
+  // would delete the whole session.
+  const manifestPath = getManifestPath(sessionDir);
+  const tmpPath = manifestPath + ".tmp";
+  fs.writeFileSync(tmpPath, JSON.stringify(manifest, null, 2));
+  fs.renameSync(tmpPath, manifestPath);
 }
 
 function removeDirSafe(dir) {
@@ -263,6 +269,14 @@ function runTranscriptionChild({ filePath, filename, languageCode }) {
     });
     let settled = false;
 
+    // A hung Riva/Python call must not block the transcription queue forever.
+    const timeoutTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill();
+      reject(new Error("Transcription timed out."));
+    }, TRANSCRIPTION_TIMEOUT_MS);
+
     child.stderr.on("data", (data) => {
       console.error(`Transcription worker: ${data}`);
     });
@@ -270,6 +284,7 @@ function runTranscriptionChild({ filePath, filename, languageCode }) {
     child.on("message", (message) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timeoutTimer);
       if (message.ok) {
         resolve(message.text || "");
       } else {
@@ -281,12 +296,14 @@ function runTranscriptionChild({ filePath, filename, languageCode }) {
     child.on("error", (err) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timeoutTimer);
       reject(err);
     });
 
     child.on("exit", (code) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timeoutTimer);
       reject(new Error(`Transcription worker exited with code ${code}.`));
     });
 
@@ -337,9 +354,19 @@ function combineSessionChunks(sessionDir, manifest) {
   return combinedPath;
 }
 
-async function finalizeSession(sessionId, { recovered = false } = {}) {
+// Combine chunks and write the final mp3. Marks the session "complete" only
+// AFTER the mp3 exists on disk, so recovery never deletes unsaved audio.
+async function finalizeSessionAudio(sessionId, { recovered = false } = {}) {
   const sessionDir = getSessionDir(sessionId);
   const manifest = readSessionManifest(sessionDir);
+
+  if (manifest.finalFilename) {
+    const existingPath = getSafeRecordingPath(manifest.finalFilename);
+    if (fs.existsSync(existingPath) && fs.statSync(existingPath).size > 0) {
+      return manifest.finalFilename;
+    }
+  }
+
   const combinedPath = combineSessionChunks(sessionDir, manifest);
   const filename = buildRecordingFilename(
     manifest.dt,
@@ -350,27 +377,60 @@ async function finalizeSession(sessionId, { recovered = false } = {}) {
 
   await convertWebmToMp3(combinedPath, filePath);
 
+  manifest.finalFilename = filename;
+  manifest.status = "complete";
+  writeSessionManifest(sessionDir, manifest);
+  return filename;
+}
+
+// Count transcription chunk files on disk and check each has transcribed text
+// in the manifest. Used on recovery to detect a partial transcript.
+function sessionTranscriptionComplete(sessionDir, manifest) {
+  const chunkFiles = fs.readdirSync(sessionDir)
+    .map((f) => {
+      const match = f.match(/^transcription-chunk-(\d+)\.webm$/);
+      return match ? Number(match[1]) : null;
+    })
+    .filter((idx) => idx !== null);
+  if (chunkFiles.length === 0) return false;
+  const transcribed = new Set(
+    (manifest.transcriptionChunks || [])
+      .filter((chunk) => (chunk.text || "").trim())
+      .map((chunk) => chunk.index)
+  );
+  return chunkFiles.every((idx) => transcribed.has(idx));
+}
+
+// Apply accumulated chunk transcriptions to the saved recording, then clean up
+// the session directory. `trustPartial` is false on recovery: queued chunk
+// transcriptions were lost with the crash, so a partial transcript must not be
+// marked "done" — retranscribe the whole file instead.
+function applySessionTranscription(sessionId, filename, { trustPartial = true } = {}) {
+  const sessionDir = getSessionDir(sessionId);
+  const manifest = readSessionManifest(sessionDir);
   const transcriptionText = getSessionTranscriptionText(manifest);
-  if (transcriptionText) {
+  const complete = trustPartial || sessionTranscriptionComplete(sessionDir, manifest);
+
+  if (transcriptionText && complete) {
     updateTranscriptionStatus(filename, {
       status: "done",
       text: transcriptionText,
       error: "",
     });
-    notifyTranscriptionUpdated();
-  } else if (manifest.transcriptionError) {
+  } else if (manifest.transcriptionError && trustPartial) {
     updateTranscriptionStatus(filename, {
       status: "failed",
       text: "",
       error: manifest.transcriptionError,
     });
-    notifyTranscriptionUpdated();
   } else {
+    // No usable per-chunk transcript: let the worker transcribe the mp3.
+    updateTranscriptionStatus(filename, { status: "none", text: "", error: "" });
     scheduleTranscriptionWorker();
   }
+  notifyTranscriptionUpdated();
 
   removeDirSafe(sessionDir);
-  return parseFilename(filename);
 }
 
 async function recoverRecordingSessions() {
@@ -396,15 +456,16 @@ async function recoverRecordingSessions() {
           removeDirSafe(sessionDir);
           continue;
         }
-        if (manifest.status === "complete") {
-          removeDirSafe(sessionDir);
-          continue;
-        }
         if (!manifest.chunks || manifest.chunks.length === 0) {
           removeDirSafe(sessionDir);
           continue;
         }
-        await finalizeSession(sessionId, { recovered: true });
+        // "complete" means the mp3 was written but transcription cleanup was
+        // interrupted; finalizeSessionAudio reuses the existing mp3. Any other
+        // status means the recording itself was interrupted.
+        const recovered = manifest.status !== "complete";
+        const filename = await finalizeSessionAudio(sessionId, { recovered });
+        applySessionTranscription(sessionId, filename, { trustPartial: false });
         console.log("Recovered interrupted recording:", sessionId);
       } catch (err) {
         console.error("Recording recovery failed for session:", sessionId, err);
@@ -726,14 +787,25 @@ ipcMain.handle("add-transcription-chunk", async (event, { sessionId, chunkData, 
 });
 
 ipcMain.handle("finish-recording-session", async (event, { sessionId }) => {
-  const sessionDir = getSessionDir(sessionId);
-  const manifest = readSessionManifest(sessionDir);
-  manifest.status = "complete";
-  writeSessionManifest(sessionDir, manifest);
+  // Save the mp3 FIRST — audio must never wait on the transcription backlog.
+  const filename = await finalizeSessionAudio(sessionId);
 
-  await waitForSessionTranscriptions(sessionId);
-  const recording = await finalizeSession(sessionId);
-  return recording;
+  updateTranscriptionStatus(filename, { status: "in-progress", error: "" });
+  notifyTranscriptionUpdated();
+
+  // Finish transcription in the background; UI updates when it drains.
+  waitForSessionTranscriptions(sessionId)
+    .then(() => applySessionTranscription(sessionId, filename))
+    .catch((err) => {
+      console.error("Failed to apply session transcription:", err);
+      updateTranscriptionStatus(filename, {
+        status: "failed",
+        error: normalizeErrorMessage(err),
+      });
+      notifyTranscriptionUpdated();
+    });
+
+  return parseFilename(filename);
 });
 
 ipcMain.handle("save-recording", async (event, { audioData, customName }) => {

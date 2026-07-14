@@ -105,14 +105,16 @@ function createMixedRecordingStream(micStream, speakerStream) {
       await audioContext.close();
     },
   };
-}
+}
 function saveBlobChunk(blob, index, saveFn, logPrefix) {
   const sessionId = currentSessionId;
   if (!sessionId || !blob || blob.size === 0) return Promise.resolve();
 
   return (async () => {
     const arrayBuffer = await blob.arrayBuffer();
-    const chunkData = Array.from(new Uint8Array(arrayBuffer));
+    // Send the typed array directly — structured clone handles it; a plain
+    // number array is ~8x the memory and far slower over IPC.
+    const chunkData = new Uint8Array(arrayBuffer);
     await saveFn(sessionId, chunkData, index);
     console.log(`${logPrefix} ${index} for session ${sessionId}`);
   })();
